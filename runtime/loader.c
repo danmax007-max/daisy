@@ -358,7 +358,7 @@ int pe2_has_luajit(void) {
     return found;
 }
 static module *mod_by_base(uint32_t b) { for (uint32_t i = 0; i < g_nmods; i++) if (g_mods[i].base == b) return &g_mods[i]; return 0; }
-static const char *base_name(const char *p) { const char *s = strrchr(p, '\\'); if (!s) s = strrchr(p, '/'); return s ? s + 1 : p; }
+static const char *base_name(const char *p) { const char *a = strrchr(p, '\\'), *b = strrchr(p, '/'), *s = a && b ? (a > b ? a : b) : (a ? a : b); return s ? s + 1 : p; }
 
 uint32_t pe2_module_by_name(const char *name) {
     const char *b = base_name(name);
@@ -741,12 +741,45 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     pe2_fixcache[(orig >> 2) & 0xffff] = (uint64_t)orig << 32 | neu;
     return (fixres){neu, 0};
 }
+/* a callback to one of our own natives (the DefWindowProc a window chains to, a COM method of ours): call it
+   directly as w32_gcall does for the same stubs. The index of the native behind a stub address, -1 for any other */
+static int native_index_at(uint32_t addr) {
+    if (addr < PE2_STUBS || addr - PE2_STUBS >= 16u * 16384) return -1;
+    for (uint32_t i = 0; i < g_nnat; i++) if (native_stub(i) == addr) return (int)i;
+    return -1;
+}
+/* each stub callback is named once (a window chains to DefWindowProc for every message it does not handle) */
+static void stub_callback_named(uint32_t addr, int ni) {
+    static uint32_t said[8]; static int nsaid;
+    for (int i = 0; i < nsaid; i++) if (said[i] == addr) return;
+    if (nsaid < 8) said[nsaid++] = addr;
+    fprintf(stderr, "pe2: callback to stub %#x = %s!%s, calling the native directly\n", addr, g_nat[ni].dll, g_nat[ni].name);
+    fflush(stderr);
+}
+/* run the native behind a stub address the way pe2_dispatch does (the thread is out of program code while it runs);
+   *ok stays 0 for any address that is not a stub whose native can be called directly: data, x87 and xmm natives
+   need their stub, and a thread without a TEB cannot run one at all */
+static uint64_t stub_callback(uint32_t addr, const uint32_t *args, int *ok) {
+    *ok = 0;
+    int ni = native_index_at(addr);
+    if (ni < 0 || !pe2_teb || (g_nat[ni].flags & (PE2_DATA | PE2_ST0 | PE2_ST1 | 32))) return 0;
+    *ok = 1;
+    stub_callback_named(addr, ni);
+    int prev = pe2_native_enter();
+    uint64_t r = dispatch((uint32_t)ni, (uint32_t *)args);
+    pe2_native_leave(prev);
+    return r;
+}
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
     if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
-    if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
+    if (!neu) {
+        int ok = 0; uint64_t nr = stub_callback(orig, args, &ok);
+        if (ok) return nr;   /* one of our own natives (a DefWindowProc, a COM method): it runs here as through its stub */
+        fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73);
+    }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
     if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
@@ -767,7 +800,15 @@ long double pe2_callback_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
     if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
-    if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
+    if (!neu) {
+        int ok = 0; uint64_t nr = stub_callback(orig, args, &ok);
+        if (ok) {   /* one of our own natives: a double result comes back through the TEB, as through its stub */
+            uint32_t fl; memcpy(&fl, pe2_teb + TEB_FRETFLAG, 4);
+            if (fl) { double d; uint32_t z = 0; memcpy(&d, pe2_teb + TEB_FRET, 8); memcpy(pe2_teb + TEB_FRETFLAG, &z, 4); return (long double)d; }
+            return (long double)(int64_t)nr;
+        }
+        fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73);
+    }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
     if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;

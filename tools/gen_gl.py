@@ -109,5 +109,5 @@ with open(os.path.join(REPO, 'runtime/gl32_gen.h'), 'w') as o:
         elif rb in TWO: ret = f'return (uint64_t){c};'
         else: ret = f'return (uint32_t){c};'
         if post and rb == 'void': ret = f'{c}; {" ".join(post)} return 0;'
-        o.write(f'NATIVE(opengl32, {n}, {slot}) {{ {" ".join(pre)} {ret} }}\n')
+        o.write(f'NATIVE(opengl32, {n}, {slot}) {{ if (!t_glc) return 0; {" ".join(pre)} {ret} }}\n')
 print(len(names), 'functions;', len(skipped), 'left out for 32-bit (pointer array without a count):', ' '.join(skipped))

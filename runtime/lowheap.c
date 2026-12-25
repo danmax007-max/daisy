@@ -99,8 +99,11 @@ uint32_t pages_alloc(uint32_t size) {
 void pages_free(uint32_t addr, uint32_t size) {
     if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
     size = (size + 0xfff) & ~0xfffu;
-    /* zero by remapping, so the next pages_alloc hands out zeroed memory */
-    mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    /* Zero by memset over exactly the 4 KB-rounded range, so the next pages_alloc hands out zeroed memory.
+       Remapping with mmap(MAP_FIXED|MAP_ANON) instead would be wrong on Apple Silicon: the kernel rounds the
+       length up to 16 KB pages, so freeing a 0x9000-byte block at 0x22fd8000 would map 0xc000 bytes and zero
+       0x22fd8000..0x22fe4000 - wiping a live neighbour (fx_smoke at 0x22fe1010) sharing the tail 16 KB page. */
+    memset(P(addr), 0, size);
     pthread_mutex_lock(&g_lock);
     uint32_t i = 0;
     while (i < g_nfree && g_free[i].start < addr) i++;

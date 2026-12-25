@@ -16,8 +16,16 @@ W64(opengl32, glTexStorage1D, void, GLenum t, GLsizei l, GLenum i, GLsizei w) { 
 W64(opengl32, glTexStorage2D, void, GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h) { glc_TexStorage2D(t, l, i, w, h); }
 W64(opengl32, glTexStorage3D, void, GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h, GLsizei d) { glc_TexStorage3D(t, l, i, w, h, d); }
 W64(opengl32, wglGetProcAddress, void *, const char *n) {
-    void *f = n ? w64_find_native("opengl32.dll", n) : 0;
-    if (glc_trace() && !f) fprintf(stderr, "gl: wglGetProcAddress(%s) = 0\n", n ? n : "(null)");
+    void *f = 0;
+    if (n) {
+        f = w64_find_native("opengl32.dll", n);
+        if (!f) { char s[96]; if (glc_strip_vendor(n, s, sizeof s)) f = w64_find_native("opengl32.dll", s); }
+    }
+    if (glc_trace() && !f) {
+        extern void *dlsym(void *, const char *);
+        fprintf(stderr, "gl: wglGetProcAddress(%s) = 0%s\n", n ? n : "(null)",
+                n && dlsym(RTLD_DEFAULT, n) ? " (the platform has it; DAISY has no typed wrapper)" : "");
+    }
     return f;
 }
 W64(opengl32, wglSwapIntervalEXT, int, int i) { return 1; }

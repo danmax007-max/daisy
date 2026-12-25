@@ -181,6 +181,7 @@ NATIVE(kernel32, SetFilePointer, 4) {
     fobj *f = h_get(a[0], H_FILE); if (!f) { set_last_error(6); return 0xffffffff; }
     int64_t off = a[2] ? ((int64_t)*(int32_t *)P(a[2]) << 32) | a[1] : (int64_t)(int32_t)a[1];
     off_t r = lseek(f->fd, off, a[3] == 0 ? SEEK_SET : a[3] == 1 ? SEEK_CUR : SEEK_END);
+    if (trace()) fprintf(stderr, "pe2: SetFilePointer h=%#x %s off=%lld move=%u -> %lld (err=%d)\n", a[0], f->wpath ? f->wpath : "?", (long long)off, a[3], (long long)r, r < 0 ? errno : 0);
     if (r < 0) { host_errno_to_win(); return 0xffffffff; }
     if (a[2]) *(uint32_t *)P(a[2]) = (uint32_t)(r >> 32);
     set_last_error(0);
@@ -190,6 +191,7 @@ NATIVE(kernel32, SetEndOfFile, 1) { fobj *f = h_get(a[0], H_FILE); if (!f) retur
 NATIVE(kernel32, FlushFileBuffers, 1) { fobj *f = h_get(a[0], H_FILE); if (f) fsync(f->fd); return 1; }
 NATIVE(kernel32, GetFileSize, 2) {
     fobj *f = h_get(a[0], H_FILE); struct stat s; if (!f || fstat(f->fd, &s)) { set_last_error(6); return 0xffffffff; }
+    if (trace()) fprintf(stderr, "pe2: GetFileSize h=%#x %s size=%lld\n", a[0], f->wpath ? f->wpath : "?", (long long)s.st_size);
     if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)(s.st_size >> 32);
     return (uint32_t)s.st_size;
 }

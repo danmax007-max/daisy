@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "gl_protos.h"
 
 enum { G_FRAMEBUFFER = 0x8D40, G_READ_FB = 0x8CA8, G_DRAW_FB = 0x8CA9, G_FB_BINDING = 0x8CA6, G_READ_FB_BINDING = 0x8CAA,
@@ -28,7 +29,7 @@ enum { G_FRAMEBUFFER = 0x8D40, G_READ_FB = 0x8CA8, G_DRAW_FB = 0x8CA9, G_FB_BIND
 typedef struct glc {
     CGLContextObj cgl; int core, compat; GLuint vao0;   /* compat: the program asked for a compatibility profile */
     GLuint fbo, rb, tex[3]; IOSurfaceRef surf[3]; int cur, w, h;
-    NSView *view; CALayer *ly; void *dc;
+    NSView *view; CALayer *ly; CATextLayer *hud; uint64_t hud_t0, next_frame; uint32_t swap_n; int hud_frames, hud_vis; void *dc;
     /* client-side vertex arrays (attribute pointers into program memory, no buffer bound): kept here and copied into
        a scratch buffer at each draw, since a core context draws from buffers only */
     struct { const void *p; GLint size; GLenum type; GLboolean norm, integer; GLsizei stride; GLint vao; } ca[16];
@@ -37,6 +38,29 @@ typedef struct glc {
 static __thread glc *t_glc; static __thread void *t_dc;
 
 static int glc_trace(void) { static int t = -1; if (t < 0) t = getenv("DAISY_GL_TRACE") != 0; return t; }
+
+__attribute__((weak)) extern int w64_gl_get_hud(void);
+static int glc_hud_on(void) {
+    if (w64_gl_get_hud) return w64_gl_get_hud();
+    const char *e = getenv("MTL_HUD_ENABLED");
+    return (e && *e && strcmp(e, "0")) ? 1 : 0;
+}
+
+/* wglGetProcAddress fallback: stripping a trailing vendor token yields the same-signature core function
+   (glActiveTextureARB IS glActiveTexture). Writes the stripped name to `out`, returns 1 if one was stripped. */
+#include <dlfcn.h>
+static int glc_strip_vendor(const char *n, char *out, int cap) {
+    static const char *const tok[] = { "ARB", "EXT", "NV", "ATI", "SGI", "IBM", "3DFX", "HP", "OES" };
+    size_t l = strlen(n);
+    for (unsigned k = 0; k < sizeof tok / sizeof *tok; k++) {
+        size_t t = strlen(tok[k]);
+        if (l > t + 2 && !strcmp(n + l - t, tok[k])) {
+            if ((long)l - (long)t >= cap) return 0;
+            memcpy(out, n, l - t); out[l - t] = 0; return 1;
+        }
+    }
+    return 0;
+}
 
 /* Mac OpenGL offers 2.1 with everything older ("legacy") or 4.1 without it ("core"). A program asking for 3.0 or
    newer gets core: an engine that asks for a version that high draws with buffers and shaders anyway. */
@@ -59,19 +83,44 @@ static glc *glc_create(int core, glc *share) {
 
 static void glc_view_size(NSView *v, int *w, int *h) {
     __block NSSize s = NSMakeSize(640, 480);
-    if (v) { if (pthread_main_np()) s = v.bounds.size; else dispatch_sync(dispatch_get_main_queue(), ^{ s = v.bounds.size; }); }
+    if (v) {
+        void (^rd)(void) = ^{ s = [v convertRectToBacking:v.bounds].size; };
+        if (pthread_main_np()) rd(); else dispatch_sync(dispatch_get_main_queue(), rd);
+    }
     *w = s.width < 1 ? 1 : (int)s.width; *h = s.height < 1 ? 1 : (int)s.height;
 }
 
 static void glc_attach_layer(glc *c) {
     if (c->ly || !c->view) return;
     NSView *v = c->view; CALayer *ly = [CALayer layer]; c->ly = [ly retain];
+    CATextLayer *hud = [CATextLayer layer]; c->hud = [hud retain];
+    int show = glc_hud_on(); c->hud_vis = show; c->hud_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); c->hud_frames = 0;
     void (^at)(void) = ^{
         [CATransaction begin]; [CATransaction setDisableActions:YES];
-        v.wantsLayer = YES; ly.frame = v.layer.bounds; ly.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        v.wantsLayer = YES;
+        if ([v respondsToSelector:@selector(setWantsBestResolutionOpenGLSurface:)]) v.wantsBestResolutionOpenGLSurface = YES;
+        CGFloat sc = v.window ? v.window.backingScaleFactor : (NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 1.0);
+        sc = sc > 0 ? sc : 1.0;
+        ly.contentsScale = sc;
+        ly.frame = v.layer.bounds; ly.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         ly.contentsGravity = kCAGravityResize; ly.opaque = YES;
         ly.transform = CATransform3DMakeScale(1, -1, 1);   /* GL's first row is the bottom of the picture */
-        [v.layer addSublayer:ly]; [CATransaction commit]; [CATransaction flush];
+        [v.layer addSublayer:ly];
+        hud.contentsScale = sc;
+        hud.font = (CFTypeRef)@"Menlo-Bold";
+        hud.fontSize = 13.0;
+        hud.foregroundColor = [NSColor colorWithCalibratedRed:0.45 green:1.0 blue:0.45 alpha:1.0].CGColor;
+        hud.backgroundColor = [NSColor colorWithCalibratedWhite:0.05 alpha:0.72].CGColor;
+        hud.cornerRadius = 6.0;
+        hud.alignmentMode = kCAAlignmentCenter;
+        hud.zPosition = 999.0;
+        CGRect vb = v.layer.bounds;
+        hud.frame = CGRectMake(vb.size.width - 290, vb.size.height - 46, 274, 30);
+        hud.autoresizingMask = kCALayerMinXMargin | kCALayerMinYMargin;
+        hud.string = @"Metal HUD  --.- FPS";
+        hud.hidden = !show;
+        [v.layer addSublayer:hud];
+        [CATransaction commit]; [CATransaction flush];
     };
     if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at);
 }
@@ -121,23 +170,66 @@ static void glc_destroy(glc *c) {
     if (!c) return;
     if (t_glc == c) glc_make_current(0, 0, 0);
     for (int i = 0; i < 3; i++) if (c->surf[i]) CFRelease(c->surf[i]);
+    if (c->hud) { CATextLayer *hud = c->hud; dispatch_async(dispatch_get_main_queue(), ^{ [hud removeFromSuperlayer]; [hud release]; }); }
     if (c->ly) { CALayer *ly = c->ly; dispatch_async(dispatch_get_main_queue(), ^{ [ly removeFromSuperlayer]; [ly release]; }); }
     CGLDestroyContext(c->cgl); free(c);
+}
+
+static int glc_fps_cap(void) {
+    static int cap = -1;
+    if (cap < 0) { const char *e = getenv("DAISY_FPS_CAP"); cap = e ? atoi(e) : 60; if (cap < 0) cap = 0; }
+    return cap;
 }
 
 /* the frame is finished: show its surface, then draw the next one into the next surface */
 static int glc_swap(void) {
     glc *c = t_glc; if (!c || !c->fbo) return 0;
-    glFinish();
+    glFlush();
     IOSurfaceRef s = c->surf[c->cur]; CFRetain(s); CALayer *ly = c->ly;
     if (ly) dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)s; [CATransaction commit]; CFRelease(s); });
     else CFRelease(s);
+    if (c->hud) {
+        int want = glc_hud_on();
+        c->hud_frames++;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t dt = now - c->hud_t0;
+        if (want != c->hud_vis || (want && dt >= 250000000ull)) {
+            double fps = dt > 0 ? (double)c->hud_frames * 1e9 / (double)dt : 0.0;
+            double ms = fps > 0.01 ? 1000.0 / fps : 0.0;
+            int rw = c->w, rh = c->h;
+            c->hud_vis = want; c->hud_t0 = now; c->hud_frames = 0;
+            CATextLayer *hud = c->hud;
+            NSString *txt = want ? [[NSString alloc] initWithFormat:@" %dx%d | %.1f FPS (%.1f ms) ", rw, rh, fps, ms] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [CATransaction begin]; [CATransaction setDisableActions:YES];
+                hud.hidden = !want;
+                if (txt) { hud.string = txt; [txt release]; }
+                [CATransaction commit];
+            });
+        }
+    }
     c->cur = (c->cur + 1) % 3;
     GLint dfb = 0; glGetIntegerv(G_FB_BINDING, &dfb);
     glBindFramebuffer(G_DRAW_FB, c->fbo);
     glFramebufferTexture2D(G_DRAW_FB, G_COLOR0, G_TEX_RECT, c->tex[c->cur], 0);
     glBindFramebuffer(G_DRAW_FB, !dfb ? c->fbo : (GLuint)dfb);
-    glc_size(c);
+    if ((++c->swap_n & 31) == 0) glc_size(c);
+    int cap = glc_fps_cap();
+    if (cap > 0) {
+        uint64_t period = 1000000000ull / (uint64_t)cap;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (!c->next_frame || now > c->next_frame + period * 2) c->next_frame = now + period;
+        else c->next_frame += period;
+        if (c->next_frame > now) {
+            uint64_t rem = c->next_frame - now;
+            if (rem > 1500000ull) {
+                uint64_t sl = rem - 1000000ull;
+                struct timespec ts = { (time_t)(sl / 1000000000ull), (long)(sl % 1000000000ull) };
+                nanosleep(&ts, 0);
+            }
+            while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < c->next_frame) {}
+        }
+    }
     return 1;
 }
 

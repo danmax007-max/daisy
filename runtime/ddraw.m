@@ -339,7 +339,7 @@ NATIVE(ddimpl, EnumDisplayModes, 5) {
 NATIVE(ddimpl, EnumSurfaces, 5) { return DD_OK; }
 NATIVE(ddimpl, FlipToGDISurface, 1) { return DD_OK; }
 NATIVE(ddimpl, GetCaps, 3) {
-    for (int k = 1; k <= 2; k++) { uint32_t *c = P(a[k]); if (!c) continue; uint32_t sz = c[0] ? c[0] : 380; if (sz > 400) sz = 400;
+    for (int k = 1; k <= 2; k++) { if (!a[k]) continue; uint32_t *c = P(a[k]); if (!c) continue; uint32_t sz = c[0] ? c[0] : 380; if (sz > 400) sz = 400;
         memset(c, 0, sz); c[0] = sz; c[1] = 0x40 | 0x200 | 0x400000 | 0x04000000 | 0x8000;   /* BLT BLTSTRETCH COLORKEY BLTCOLORFILL PALETTE */
         c[3] = 0x200; c[6] = 0x4 | 0x40; c[15] = 256u << 20; c[16] = 256u << 20; }
     return DD_OK;

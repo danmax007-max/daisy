@@ -15,7 +15,7 @@ typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lc
 #include <wctype.h>
 #include <ctype.h>
 void *w64_native_fn(const char *, const char *); extern const w64_mod *w64_main; static const uint8_t *w_base(void) { return (const uint8_t *)(w64_main ? w64_main->base : 0); }
-static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_hide, g_raw; static w64win *g_focus;
+static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_hide, g_raw, g_app_active, g_fullscreen; static w64win *g_focus;
 static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_rawq[256]; static uint32_t g_rawn;
 #define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
 #define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
@@ -79,9 +79,9 @@ static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { return ws
 @interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
 @implementation W64Del
 - (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
-- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
+- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); if (g_fullscreen) [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationAutoHideMenuBar]; post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
-- (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
+- (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) { if (g_fullscreen) [NSApp setPresentationOptions:NSApplicationPresentationDefault]; if (g_app_active) { g_app_active = 0; post(w, 0x1c, 0, 0); } } }
 - (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
 - (void)windowDidResize:(id)n { [self moved]; }
 - (void)windowDidMove:(id)n { [self moved]; }
@@ -158,7 +158,7 @@ static void main_pump(int wait) { if (!g_main_tid) g_main_tid = self(); __atomic
 static void pump(int wait) { drain(); if (pthread_main_np()) { main_pump(wait); if (wait) plug_wait_hook(); drain(); return; } if (wait) { pthread_mutex_lock(&g_m); qwait(10); pthread_mutex_unlock(&g_m); plug_wait_hook(); drain(); } }
 typedef struct { w64win *w; uint64_t id; uint32_t ms, tid; uint64_t due; void *f; } tmr; static tmr g_tm[256]; static uint64_t g_tid = 1000;
 static uint64_t nowms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
-static int due(msg64 *o, w64win *w) { uint32_t me = self(); uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && (!w || g_tm[i].w == w) && t >= g_tm[i].due) { g_tm[i].due = t + g_tm[i].ms; memset(o, 0, sizeof *o); o->h = g_tm[i].w; o->m = 0x113; o->w = g_tm[i].id; o->l = (int64_t)g_tm[i].f; o->t = (uint32_t)t; return 1; } return 0; }
+static int due(msg64 *o, w64win *w, int rm) { uint32_t me = self(); uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && (!w || g_tm[i].w == w) && t >= g_tm[i].due) { if (rm) g_tm[i].due = t + g_tm[i].ms; memset(o, 0, sizeof *o); o->h = g_tm[i].w; o->m = 0x113; o->w = g_tm[i].id; o->l = (int64_t)g_tm[i].f; o->t = (uint32_t)t; return 1; } return 0; }
 static const char *nrw(const uint16_t *w, char *b, int n) { int i = 0; for (; w && w[i] && i < n - 1; i++) b[i] = (char)w[i]; b[i] = 0; return b; }
 #define CX1 ((int)w64_screen().width)
 #define CY1 ((int)w64_screen().height)
@@ -189,7 +189,48 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
 #endif
 #include "foreign.h"
 #include "win.h"
-void w64_bar(w64win *w) { showbar(w); }
+static volatile int g_w64_hud = -1;
+int w64_gl_get_hud(void) {
+    if (g_w64_hud < 0) { const char *e = getenv("MTL_HUD_ENABLED"); g_w64_hud = (e && *e && strcmp(e, "0")) ? 1 : 0; }
+    return g_w64_hud;
+}
+void w64_gl_set_hud(int on) { g_w64_hud = on ? 1 : 0; }
+@interface W64HudTarget : NSObject @end
+@implementation W64HudTarget
+- (void)toggleHud:(NSMenuItem *)it {
+    int on = !w64_gl_get_hud();
+    w64_gl_set_hud(on);
+    it.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+}
+@end
+static W64HudTarget *g_hud_tgt;
+static void ensure_hud_menu(w64win *w) {
+    if (!NSApp) return;
+    if (!g_hud_tgt) g_hud_tgt = [W64HudTarget new];
+    NSMenu *bar = [NSApp mainMenu];
+    if (!bar) {
+        bar = [[NSMenu alloc] initWithTitle:@""];
+        NSMenuItem *app = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+        NSMenu *am = [[NSMenu alloc] initWithTitle:@""];
+        [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"];
+        [am addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *q = [am addItemWithTitle:@"Quit" action:@selector(quitw:) keyEquivalent:@"q"];
+        if (w && w->win) q.target = w->win.delegate;
+        app.submenu = am;
+        [bar addItem:app];
+        [NSApp setMainMenu:bar];
+    }
+    for (NSMenuItem *it in bar.itemArray) if ([it.title isEqualToString:@"View"]) return;
+    NSMenuItem *vi = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
+    NSMenu *vm = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *hi = [vm addItemWithTitle:@"Metal HUD" action:@selector(toggleHud:) keyEquivalent:@"h"];
+    hi.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    hi.target = g_hud_tgt;
+    hi.state = w64_gl_get_hud() ? NSControlStateValueOn : NSControlStateValueOff;
+    vi.submenu = vm;
+    [bar addItem:vi];
+}
+void w64_bar(w64win *w) { showbar(w); ensure_hud_menu(w); }
 /* Windows activates a window when its program shows it; macOS may delay or refuse focus, and then no key event arrives */
 /* WM_QUIT belongs to the thread that asked for it: each thread has its own (one global slot let a worker's quit end
    the main loop, or the main thread's quit be lost when a worker asked too) */
@@ -243,14 +284,86 @@ U(MonitorFromWindow, void *, void *w, uint32_t f) { return (void *)0x77; }
 U(MonitorFromPoint, void *, uint64_t p, uint32_t f) { return (void *)0x77; }
 U(MonitorFromRect, void *, void *r, uint32_t f) { return (void *)0x77; }
 U(EnumDisplayDevicesW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { if (i) return 0; memset(o + 4, 0, 836); const char *s = "\\\\.\\DISPLAY1"; for (int k = 0; s[k]; k++) ((uint16_t *)(o + 4))[k] = s[k]; s = "Mac display"; for (int k = 0; s[k]; k++) ((uint16_t *)(o + 68))[k] = s[k]; uint32_t st = 5; memcpy(o + 324, &st, 4); return 1; }
-static int devmode(uint32_t i, uint8_t *o) { static const int m[][2] = {{0, 0}, {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}}; int w = CX1, h = CY1; if (i < 0xfffffffe && i) { if (i > 7) return 0; w = m[i][0]; h = m[i][1]; } memset(o, 0, 220); uint16_t z = 220; memcpy(o + 68, &z, 2); uint32_t fl = 0x5c0000; memcpy(o + 72, &fl, 4); uint32_t v[5] = {32, (uint32_t)w, (uint32_t)h, 0, 60}; memcpy(o + 168, v, 20); return 1; }
+/* The mode ChangeDisplaySettings last applied (the game thread changes modes; no lock needed). EDS(current)
+   echoes this back, so a game that sets a mode and then verifies it sees its own mode, not the physical
+   screen. CDS(NULL, 0) resets to the physical screen; CDS_TEST only probes and records nothing. */
+static struct { int on; uint32_t w, h, bpp, hz; } g_dmode;
+static void dmode_record(void *dm, uint32_t f) {
+    if (!dm) {
+        if (f == 0) {
+            g_dmode.on = 0;
+            if (g_fullscreen) {
+                g_fullscreen = 0;
+                on_main(^{ if (NSApp) [NSApp setPresentationOptions:NSApplicationPresentationDefault]; });
+            }
+        }
+        return;
+    }
+    if (f & 0x2) return;                                     /* CDS_TEST */
+    uint32_t *d = (uint32_t *)dm;                            /* DEVMODEA: bpp@104, width@108, height@112, freq@120 */
+    uint32_t w = d[27], h = d[28], bpp = d[26], hz = d[30];
+    if (w && h) {
+        g_dmode.on = 1; g_dmode.w = w; g_dmode.h = h; g_dmode.bpp = bpp ? bpp : 32; g_dmode.hz = hz ? hz : 60;
+        if (f & 0x4) {                                       /* CDS_FULLSCREEN: true borderless fullscreen */
+            g_fullscreen = 1;
+            on_main(^{ if (NSApp) [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationAutoHideMenuBar]; });
+            for (int i = g_nw - 1; i >= 0; i--) {
+                w64win *tw = g_w[i];
+                if (tw && !tw->parent && !tw->msgonly && (tw->win || tw->lazy) && strcasecmp(tw->cls, "Knights Cinematic Backdrop")) {
+                    __block CGFloat sc = 1.0;
+                    __block NSRect sf = NSMakeRect(0, 0, w, h);
+                    on_main(^{
+                        NSScreen *scr = (tw->win ? tw->win.screen : nil) ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+                        if (scr) {
+                            sf = scr.frame;
+                            if (scr.backingScaleFactor > 0) sc = scr.backingScaleFactor;
+                        }
+                    });
+                    int pw = (int)(w / sc + 0.5), ph = (int)(h / sc + 0.5);
+                    if (tw->lazy) {
+                        tw->lx = 0; tw->ly = 0; tw->lw = pw; tw->lh = ph;
+                        tw->rx = 0; tw->ry = 0; tw->rw = pw; tw->rh = ph;
+                        tw->lstyle &= ~0xc00000u;            /* borderless fullscreen */
+                    } else {
+                        tw->style &= ~0xc00000u;
+                        tw->rx = 0; tw->ry = 0; tw->rw = pw; tw->rh = ph;
+                        on_main(^{
+                            tw->win.styleMask = NSWindowStyleMaskBorderless;
+                            NSRect r = (pw == (int)sf.size.width && ph == (int)sf.size.height)
+                                ? sf : NSMakeRect(sf.origin.x, sf.origin.y + sf.size.height - ph, pw, ph);
+                            [tw->win setFrame:r display:YES];
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+static NSSize backing_screen(void) {
+    __block NSSize sz = w64_screen();
+    on_main(^{
+        NSScreen *sc = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+        if (sc) sz = [sc convertRectToBacking:sc.frame].size;
+    });
+    return sz;
+}
+static int devmode(uint32_t i, uint8_t *o) {
+    static const int m[][2] = {{0, 0}, {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    NSSize bs = backing_screen();
+    int w = (int)bs.width, h = (int)bs.height, bpp = 32, hz = 60;
+    if (g_dmode.on && (i == 0 || i == 0xffffffff)) { w = g_dmode.w; h = g_dmode.h; bpp = g_dmode.bpp; hz = g_dmode.hz; }
+    else if (i < 0xfffffffe && i) { if (i >= (uint32_t)(sizeof(m) / sizeof(m[0]))) return 0; w = m[i][0]; h = m[i][1]; }
+    memset(o, 0, 220); uint16_t z = 220; memcpy(o + 68, &z, 2); uint32_t fl = 0x5c0000; memcpy(o + 72, &fl, 4);
+    uint32_t v[5] = {(uint32_t)bpp, (uint32_t)w, (uint32_t)h, 0, (uint32_t)hz}; memcpy(o + 168, v, 20); return 1;
+}
 U(EnumDisplaySettingsW, int, const void *d, uint32_t i, uint8_t *o) { return devmode(i, o); }
 U(EnumDisplaySettingsExW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { return devmode(i, o); }
 U(ChangeDisplaySettingsExW, int, const void *d, void *m, void *w, uint32_t f, void *l) { return 0; }
 #if DAISY_W32   /* 32-bit programs with a window: the A forms (64-bit programs get them from gap.c). A mode change always
                   "succeeds": the game runs in a window or fills the screen as it is */
-U(ChangeDisplaySettingsA, int, void *m, uint32_t f) { return 0; }
-U(ChangeDisplaySettingsExA, int, const char *d, void *m, void *w, uint32_t f, void *l) { return 0; }
+U(ChangeDisplaySettingsA, int, void *m, uint32_t f) { dmode_record(m, f); return 0; }
+U(ChangeDisplaySettingsExA, int, const char *d, void *m, void *w, uint32_t f, void *l) { dmode_record(m, f); return 0; }
 U(EnumDisplaySettingsA, int, const char *d, uint32_t i, uint8_t *m) {
     uint8_t w[220] = {0}; *(uint16_t *)(w + 68) = 220; if (!devmode(i, w)) return 0;
     for (int k = 0; k < 32; k++) m[k] = (uint8_t)((uint16_t *)w)[k]; memcpy(m + 32, w + 64, 38);

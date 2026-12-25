@@ -71,8 +71,16 @@ NATIVE(opengl32, glTexStorage1D, 4) { glc_TexStorage1D(a[0], (GLsizei)a[1], a[2]
 NATIVE(opengl32, glTexStorage2D, 5) { glc_TexStorage2D(a[0], (GLsizei)a[1], a[2], (GLsizei)a[3], (GLsizei)a[4]); return 0; }
 NATIVE(opengl32, glTexStorage3D, 6) { glc_TexStorage3D(a[0], (GLsizei)a[1], a[2], (GLsizei)a[3], (GLsizei)a[4], (GLsizei)a[5]); return 0; }
 NATIVE(opengl32, wglGetProcAddress, 1) {
-    const char *n = P(a[0]); uint32_t f = n ? pe2_native_find("opengl32.dll", n) : 0;
-    if (glc_trace() && !f) fprintf(stderr, "gl: wglGetProcAddress(%s) = 0\n", n ? n : "(null)");
+    const char *n = P(a[0]); uint32_t f = 0;
+    if (n) {
+        f = pe2_native_find("opengl32.dll", n);
+        if (!f) { char s[96]; if (glc_strip_vendor(n, s, sizeof s)) f = pe2_native_find("opengl32.dll", s); }
+    }
+    if (glc_trace() && !f) {
+        extern void *dlsym(void *, const char *);
+        fprintf(stderr, "gl: wglGetProcAddress(%s) = 0%s\n", n ? n : "(null)",
+                n && dlsym(RTLD_DEFAULT, n) ? " (the platform has it; DAISY has no typed wrapper)" : "");
+    }
     return f;
 }
 NATIVE(opengl32, wglSwapIntervalEXT, 1) { return 1; }

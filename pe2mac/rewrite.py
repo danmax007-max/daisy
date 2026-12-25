@@ -406,6 +406,13 @@ class Rewriter:
                         if bound: continue   # an entry for a value the guard rules out can be anything
                         break
                     new.add(v - pe.base)
+                # Negative-indexed jump tables (MSVC CRT memcpy/memmove: jmp [ecx*4 + table] with ecx in -7..0):
+                # walk backward while entries point to nearby code in the same function/neighborhood.
+                for e in range(-1, -65, -1):
+                    v = pe.u32(tab + 4 * e)
+                    if v is None or not pe.is_exec(v - pe.base) or abs((v - pe.base) - r) >= 0x10000:
+                        break
+                    new.add(v - pe.base)
             # a function named only by an immediate (push offset cb / mov [x], offset cb: AssaultCube's atexit callback
             # at 0x49d490): with no relocations it is found here, if it starts where functions start (after int3/nop
             # padding or a ret, or 16-aligned), so a constant that happens to fall inside code is not taken
@@ -447,6 +454,12 @@ class Rewriter:
                     if tab + 4 * e not in pe.relocs: break
                     v = (pe.u32(tab + 4 * e) or 0) - pe.base
                     if not pe.is_exec(v): break
+                    if v not in self.insns: new.add(v)
+                    self.entries.add(v)
+                for e in range(-1, -65, -1):
+                    if tab + 4 * e not in pe.relocs: break
+                    v = (pe.u32(tab + 4 * e) or 0) - pe.base
+                    if not pe.is_exec(v) or abs(v - r) >= 0x10000: break
                     if v not in self.insns: new.add(v)
                     self.entries.add(v)
             if not new: break
